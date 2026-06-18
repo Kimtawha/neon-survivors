@@ -1,0 +1,415 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<title>Neon Survivors</title>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+body { background:#000; display:flex; justify-content:center; align-items:center; height:100vh; overflow:hidden; }
+canvas { display:block; image-rendering:pixelated; }
+</style>
+</head>
+<body>
+<canvas id="c" width="800" height="600"></canvas>
+<script>
+'use strict';
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const W = 800, H = 600;
+
+// ── Palette ────────────────────────────────────────────────────────
+const PAL = {
+  '.':null,
+  'C':'#00FFEE','c':'#008877','v':'#003344','V':'#66FFFF',
+  'B':'#1166DD','b':'#003399',
+  'R':'#FF4422','r':'#881100',
+  'O':'#FF8833','o':'#AA4400',
+  'Y':'#FFEE00','y':'#887700',
+};
+const PX = 4;
+
+// ── Sprites (dot art, each char = 1 pixel) ─────────────────────────
+const SPR_PLAYER = [
+  '..CCCC..',
+  '.CCCCCC.',
+  '.CvvvvC.',
+  '.CvvvvC.',
+  '..CCCC..',
+  '.bbBBbb.',
+  'bBBBBBBb',
+  '.bBBBBb.',
+  '.b.bb.b.',
+  '.b.bb.b.',
+];
+const SPR_ENEMY = [
+  '..RRRR..',
+  '.RRRRRR.',
+  '.RrrrrR.',
+  '.RrrrrR.',
+  '..RRRR..',
+  '.ooOOoo.',
+  'oOOOOOOo',
+  '.oOOOOo.',
+  '.o.oo.o.',
+  '.o.oo.o.',
+];
+const SPR_GEM = [
+  '..Y..',
+  '.YyY.',
+  'YyYyY',
+  '.YyY.',
+  '..Y..',
+];
+
+// ── Render helpers ─────────────────────────────────────────────────
+function spr(data, x, y, scale, glow) {
+  if (glow) { ctx.shadowBlur = 14; ctx.shadowColor = glow; }
+  for (let r = 0; r < data.length; r++)
+    for (let c = 0; c < data[r].length; c++) {
+      const col = PAL[data[r][c]];
+      if (!col) continue;
+      ctx.fillStyle = col;
+      ctx.fillRect(x + c * scale | 0, y + r * scale | 0, scale, scale);
+    }
+  if (glow) ctx.shadowBlur = 0;
+}
+
+function rrect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x+r,y); ctx.lineTo(x+w-r,y); ctx.quadraticCurveTo(x+w,y,x+w,y+r);
+  ctx.lineTo(x+w,y+h-r); ctx.quadraticCurveTo(x+w,y+h,x+w-r,y+h);
+  ctx.lineTo(x+r,y+h); ctx.quadraticCurveTo(x,y+h,x,y+h-r);
+  ctx.lineTo(x,y+r); ctx.quadraticCurveTo(x,y,x+r,y);
+  ctx.closePath();
+}
+
+function hd(ax,ay,bx,by) { return Math.hypot(bx-ax, by-ay); }
+function nrm(dx,dy) { const l=Math.hypot(dx,dy); return l?{x:dx/l,y:dy/l}:{x:0,y:0}; }
+function scr(wx,wy) { return {x:wx-cam.x, y:wy-cam.y}; }
+
+// ── Game state ─────────────────────────────────────────────────────
+const ST = {START:0,PLAY:1,LEVELUP:2,OVER:3};
+let state = ST.START;
+let pl, enemies, bullets, gems, cam;
+let spawnT, spawnI, survT, kills, cards, animT=0, lastTs=0;
+
+const CARD_DEFS = [
+  {label:'DAMAGE UP',  desc:'+10% Coilgun Damage', fn(){pl.dmg  *= 1.1;}},
+  {label:'SPEED UP',   desc:'+10% Move Speed',      fn(){pl.spd  *= 1.1;}},
+  {label:'RAPID FIRE', desc:'-10% Attack Cooldown', fn(){pl.atkCD*= 0.9;}},
+];
+
+function init() {
+  pl = {x:0,y:0, hp:100,maxHp:100, spd:150,dmg:10, atkCD:1.0,atkT:0,
+        xp:0,xpMax:50, level:1, hurtT:0};
+  enemies=[]; bullets=[]; gems=[]; cards=[];
+  cam={x:-W/2, y:-H/2};
+  spawnT=0; spawnI=3; survT=0; kills=0; lastTs=0;
+}
+
+// ── Input ──────────────────────────────────────────────────────────
+const keys = {};
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (state===ST.START  && e.code==='Space') { init(); state=ST.PLAY; }
+  if (state===ST.OVER   && e.code==='Space') { init(); state=ST.PLAY; }
+  if (state===ST.LEVELUP) {
+    const i = ['Digit1','Digit2','Digit3'].indexOf(e.code);
+    if (i>=0 && cards[i]) { cards[i].fn(); state=ST.PLAY; }
+  }
+});
+addEventListener('keyup', e => { keys[e.code]=false; });
+
+// ── Spawn ──────────────────────────────────────────────────────────
+function spawnEnemy() {
+  const m=110, s=Math.floor(Math.random()*4);
+  let x,y;
+  if      (s===0){x=cam.x+Math.random()*W; y=cam.y-m;}
+  else if (s===1){x=cam.x+Math.random()*W; y=cam.y+H+m;}
+  else if (s===2){x=cam.x-m;               y=cam.y+Math.random()*H;}
+  else           {x=cam.x+W+m;             y=cam.y+Math.random()*H;}
+  enemies.push({x,y,hp:30,maxHp:30,spd:55+Math.random()*25});
+}
+
+// ── Update ─────────────────────────────────────────────────────────
+function update(dt) {
+  if (state!==ST.PLAY) return;
+  survT += dt;
+
+  // Player move
+  let dx=0, dy=0;
+  if (keys['ArrowUp']   ||keys['KeyW']) dy--;
+  if (keys['ArrowDown'] ||keys['KeyS']) dy++;
+  if (keys['ArrowLeft'] ||keys['KeyA']) dx--;
+  if (keys['ArrowRight']||keys['KeyD']) dx++;
+  const mv=nrm(dx,dy);
+  pl.x+=mv.x*pl.spd*dt;
+  pl.y+=mv.y*pl.spd*dt;
+  cam.x=pl.x-W/2; cam.y=pl.y-H/2;
+
+  // Auto attack
+  pl.atkT-=dt;
+  if (pl.atkT<=0 && enemies.length>0) {
+    pl.atkT=pl.atkCD;
+    let near=null, nd=Infinity;
+    for (const e of enemies) { const d=hd(pl.x,pl.y,e.x,e.y); if(d<nd){nd=d;near=e;} }
+    if (near) {
+      const dir=nrm(near.x-pl.x,near.y-pl.y);
+      bullets.push({x:pl.x,y:pl.y,vx:dir.x*420,vy:dir.y*420,life:3});
+    }
+  }
+
+  // Bullets
+  for (let i=bullets.length-1;i>=0;i--) {
+    const b=bullets[i];
+    b.x+=b.vx*dt; b.y+=b.vy*dt; b.life-=dt;
+    if (b.life<=0){bullets.splice(i,1);continue;}
+    for (let j=enemies.length-1;j>=0;j--) {
+      if (hd(b.x,b.y,enemies[j].x,enemies[j].y)<16) {
+        enemies[j].hp-=pl.dmg;
+        if (enemies[j].hp<=0) { gems.push({x:enemies[j].x,y:enemies[j].y,val:10}); enemies.splice(j,1); kills++; }
+        bullets.splice(i,1); break;
+      }
+    }
+  }
+
+  // Enemies move + contact damage
+  pl.hurtT=Math.max(0,pl.hurtT-dt);
+  for (const e of enemies) {
+    const dir=nrm(pl.x-e.x,pl.y-e.y);
+    e.x+=dir.x*e.spd*dt; e.y+=dir.y*e.spd*dt;
+    if (hd(e.x,e.y,pl.x,pl.y)<22) { pl.hp-=15*dt; pl.hurtT=0.15; }
+  }
+
+  // XP gems
+  for (let i=gems.length-1;i>=0;i--) {
+    const g=gems[i];
+    const d=hd(g.x,g.y,pl.x,pl.y);
+    if (d<70) {
+      const dir=nrm(pl.x-g.x,pl.y-g.y);
+      const spd=Math.max(160,(70-d)*5);
+      g.x+=dir.x*spd*dt; g.y+=dir.y*spd*dt;
+      if (hd(g.x,g.y,pl.x,pl.y)<10) {
+        pl.xp+=g.val; gems.splice(i,1);
+        if (pl.xp>=pl.xpMax) {
+          pl.xp-=pl.xpMax;
+          pl.xpMax=Math.floor(pl.xpMax*1.3+15);
+          pl.level++;
+          cards=[...CARD_DEFS].sort(()=>Math.random()-0.5);
+          state=ST.LEVELUP;
+        }
+      }
+    }
+  }
+
+  // Spawn wave
+  spawnT+=dt;
+  if (spawnT>=spawnI) {
+    spawnT=0;
+    spawnI=Math.max(0.7, 3-survT*0.025);
+    const n=1+Math.floor(survT/35);
+    for (let i=0;i<n;i++) spawnEnemy();
+  }
+
+  if (pl.hp<=0) { pl.hp=0; state=ST.OVER; }
+}
+
+// ── Draw: Background ───────────────────────────────────────────────
+function drawBG() {
+  ctx.fillStyle='#03040F'; ctx.fillRect(0,0,W,H);
+  const G=64;
+  const ox=((-(cam.x%G))%G+G)%G;
+  const oy=((-(cam.y%G))%G+G)%G;
+  for (let x=ox;x<W+G;x+=G) {
+    const hi=Math.round((cam.x+x)/G)%5===0;
+    ctx.strokeStyle=hi?'#142848':'#070F1E'; ctx.lineWidth=hi?1:0.5;
+    if(hi){ctx.shadowBlur=5;ctx.shadowColor='#0044AA';}
+    ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,H);ctx.stroke();
+    ctx.shadowBlur=0;
+  }
+  for (let y=oy;y<H+G;y+=G) {
+    const hi=Math.round((cam.y+y)/G)%5===0;
+    ctx.strokeStyle=hi?'#142848':'#070F1E'; ctx.lineWidth=hi?1:0.5;
+    if(hi){ctx.shadowBlur=5;ctx.shadowColor='#0044AA';}
+    ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke();
+    ctx.shadowBlur=0;
+  }
+}
+
+// ── Draw: Entities ─────────────────────────────────────────────────
+function drawPlayer() {
+  const sc=scr(pl.x,pl.y);
+  const sw=SPR_PLAYER[0].length*PX, sh=SPR_PLAYER.length*PX;
+  const x=sc.x-sw/2|0, y=sc.y-sh/2|0;
+  spr(SPR_PLAYER,x,y,PX,pl.hurtT>0?'#FF0000':'#00FFEE');
+  const f=Math.max(0,pl.hp/pl.maxHp);
+  ctx.fillStyle='#220000'; ctx.fillRect(x,y+sh+3,sw,3);
+  const hc=f>.5?'#00FF66':f>.25?'#FFAA00':'#FF2200';
+  ctx.fillStyle=hc; ctx.shadowBlur=4; ctx.shadowColor=hc;
+  ctx.fillRect(x,y+sh+3,sw*f|0,3); ctx.shadowBlur=0;
+}
+
+function drawEnemies() {
+  const sw=SPR_ENEMY[0].length*PX, sh=SPR_ENEMY.length*PX;
+  for (const e of enemies) {
+    const sc=scr(e.x,e.y);
+    if(sc.x<-60||sc.x>W+60||sc.y<-60||sc.y>H+60) continue;
+    const x=sc.x-sw/2|0, y=sc.y-sh/2|0;
+    spr(SPR_ENEMY,x,y,PX,'#FF3300');
+    ctx.fillStyle='#110000'; ctx.fillRect(x,y-5,sw,2);
+    ctx.fillStyle='#FF2200'; ctx.shadowBlur=3; ctx.shadowColor='#FF0000';
+    ctx.fillRect(x,y-5,sw*(e.hp/e.maxHp)|0,2); ctx.shadowBlur=0;
+  }
+}
+
+function drawBullets() {
+  ctx.fillStyle='#00FFFF'; ctx.shadowBlur=12; ctx.shadowColor='#00FFFF';
+  for (const b of bullets) {
+    const sc=scr(b.x,b.y);
+    ctx.beginPath(); ctx.arc(sc.x,sc.y,3,0,Math.PI*2); ctx.fill();
+  }
+  ctx.shadowBlur=0;
+}
+
+function drawGems() {
+  const GS=3, gw=SPR_GEM[0].length*GS, gh=SPR_GEM.length*GS;
+  for (const g of gems) {
+    const sc=scr(g.x,g.y);
+    if(sc.x<-20||sc.x>W+20||sc.y<-20||sc.y>H+20) continue;
+    spr(SPR_GEM,sc.x-gw/2|0,sc.y-gh/2|0,GS,'#FFEE00');
+  }
+}
+
+// ── Draw: HUD ──────────────────────────────────────────────────────
+function drawHUD() {
+  const P=10;
+  ctx.fillStyle='rgba(1,3,14,.9)'; ctx.fillRect(0,0,W,52);
+  ctx.strokeStyle='#0A2040'; ctx.lineWidth=1; ctx.strokeRect(0,0,W,52);
+
+  const mm=String(Math.floor(survT/60)).padStart(2,'0');
+  const ss=String(Math.floor(survT%60)).padStart(2,'0');
+  ctx.fillStyle='#00FFEE'; ctx.shadowBlur=10; ctx.shadowColor='#00FFEE';
+  ctx.font='bold 22px "Courier New"'; ctx.textAlign='center';
+  ctx.fillText(`${mm}:${ss}`,W/2,34); ctx.shadowBlur=0;
+
+  ctx.fillStyle='#AAAAFF'; ctx.font='13px "Courier New"'; ctx.textAlign='left';
+  ctx.fillText(`LV ${pl.level}`,P,18);
+
+  ctx.fillStyle='#0A0022'; ctx.fillRect(P,24,130,8);
+  ctx.fillStyle='#9933FF'; ctx.shadowBlur=6; ctx.shadowColor='#9933FF';
+  ctx.fillRect(P,24,130*Math.min(1,pl.xp/pl.xpMax)|0,8); ctx.shadowBlur=0;
+  ctx.strokeStyle='rgba(68,34,102,.8)'; ctx.lineWidth=1; ctx.strokeRect(P,24,130,8);
+
+  const hbx=W-P-150;
+  ctx.fillStyle='#111'; ctx.fillRect(hbx,10,150,14);
+  const hf=Math.max(0,pl.hp/pl.maxHp);
+  const hc=hf>.5?'#00FF66':hf>.25?'#FFAA00':'#FF2200';
+  ctx.fillStyle=hc; ctx.shadowBlur=6; ctx.shadowColor=hc;
+  ctx.fillRect(hbx,10,150*hf|0,14); ctx.shadowBlur=0;
+  ctx.fillStyle='#FFF'; ctx.font='10px "Courier New"'; ctx.textAlign='center';
+  ctx.fillText(`HP ${Math.ceil(pl.hp)}/${pl.maxHp}`,hbx+75,22);
+
+  ctx.fillStyle='#FF4422'; ctx.shadowBlur=5; ctx.shadowColor='#FF4422';
+  ctx.font='13px "Courier New"'; ctx.textAlign='right';
+  ctx.fillText(`KILLS: ${kills}`,W-P,48); ctx.shadowBlur=0;
+  ctx.textAlign='left';
+}
+
+// ── Draw: Level Up screen ──────────────────────────────────────────
+function drawLevelUp() {
+  ctx.fillStyle='rgba(0,2,15,.85)'; ctx.fillRect(0,0,W,H);
+  const pulse=0.85+0.15*Math.sin(animT*3);
+  ctx.fillStyle=`rgba(255,220,0,${pulse})`; ctx.shadowBlur=22; ctx.shadowColor='#FFDD00';
+  ctx.font='bold 26px "Courier New"'; ctx.textAlign='center';
+  ctx.fillText('─── LEVEL UP ───',W/2,H/2-110); ctx.shadowBlur=0;
+
+  const cw=190, ch=110, gap=18;
+  const cx0=(W-(3*cw+2*gap))/2, cy=H/2-60;
+  for (let i=0;i<3;i++) {
+    const card=cards[i], x=cx0+i*(cw+gap);
+    ctx.shadowBlur=12; ctx.shadowColor='#00FFEE';
+    ctx.strokeStyle='#00FFEE'; ctx.lineWidth=2;
+    rrect(x,cy,cw,ch,6); ctx.stroke(); ctx.shadowBlur=0;
+    ctx.fillStyle='#001825'; rrect(x,cy,cw,ch,6); ctx.fill();
+    ctx.fillStyle='#00FFEE'; ctx.shadowBlur=8; ctx.shadowColor='#00FFEE';
+    ctx.font='bold 15px "Courier New"'; ctx.textAlign='center';
+    ctx.fillText(`[${i+1}]`,x+cw/2,cy+26); ctx.shadowBlur=0;
+    ctx.fillStyle='#FFF'; ctx.font='bold 12px "Courier New"';
+    ctx.fillText(card.label,x+cw/2,cy+52);
+    ctx.fillStyle='#7799BB'; ctx.font='11px "Courier New"';
+    ctx.fillText(card.desc,x+cw/2,cy+74);
+  }
+  ctx.fillStyle='#445566'; ctx.font='12px "Courier New"'; ctx.textAlign='center';
+  ctx.fillText('Press  1 / 2 / 3  to choose',W/2,cy+ch+26);
+  ctx.textAlign='left';
+}
+
+// ── Draw: Start screen ─────────────────────────────────────────────
+function drawStart() {
+  ctx.fillStyle='#03040F'; ctx.fillRect(0,0,W,H);
+  ctx.strokeStyle='#060F22'; ctx.lineWidth=0.5;
+  for(let x=0;x<W;x+=64){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,H);ctx.stroke();}
+  for(let y=0;y<H;y+=64){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke();}
+
+  const scanY=(animT*80)%H;
+  ctx.fillStyle=`rgba(0,200,255,${0.04+0.02*Math.sin(animT*2)})`;
+  ctx.fillRect(0,scanY-2,W,4);
+
+  ctx.textAlign='center';
+  ctx.fillStyle='#00FFEE'; ctx.shadowBlur=40; ctx.shadowColor='#00FFEE';
+  ctx.font='bold 52px "Courier New"'; ctx.fillText('NEON SURVIVORS',W/2,H/2-70);
+  ctx.shadowBlur=0;
+  ctx.fillStyle='#FF5533'; ctx.shadowBlur=12; ctx.shadowColor='#FF5533';
+  ctx.font='16px "Courier New"';
+  ctx.fillText('BLADE RUNNER  ·  FOXTROT UNIT  ·  2049',W/2,H/2-26);
+  ctx.shadowBlur=0;
+  if(Math.floor(Date.now()/600)%2===0){
+    ctx.fillStyle='#FFF'; ctx.font='15px "Courier New"';
+    ctx.fillText('──  SPACE  TO  BEGIN  ──',W/2,H/2+32);
+  }
+  ctx.fillStyle='#334455'; ctx.font='12px "Courier New"';
+  ctx.fillText('WASD / Arrow Keys  ·  Auto Coilgun  ·  Collect XP Gems',W/2,H/2+76);
+  ctx.textAlign='left';
+}
+
+// ── Draw: Game Over ────────────────────────────────────────────────
+function drawOver() {
+  ctx.fillStyle='rgba(0,0,0,.88)'; ctx.fillRect(0,0,W,H);
+  ctx.textAlign='center';
+  ctx.fillStyle='#FF0000'; ctx.shadowBlur=35; ctx.shadowColor='#FF0000';
+  ctx.font='bold 44px "Courier New"'; ctx.fillText('FLATLINED',W/2,H/2-80);
+  ctx.shadowBlur=0;
+  const mm=String(Math.floor(survT/60)).padStart(2,'0');
+  const ss=String(Math.floor(survT%60)).padStart(2,'0');
+  ctx.fillStyle='#AABBCC'; ctx.font='18px "Courier New"';
+  ctx.fillText(`Survival  ${mm}:${ss}`,W/2,H/2-18);
+  ctx.fillStyle='#FF6644'; ctx.fillText(`Kills  ${kills}`,W/2,H/2+18);
+  ctx.fillStyle='#AAAAFF'; ctx.fillText(`Level  ${pl.level}`,W/2,H/2+54);
+  if(Math.floor(Date.now()/600)%2===0){
+    ctx.fillStyle='#FFF'; ctx.font='15px "Courier New"';
+    ctx.fillText('──  SPACE  TO  RETRY  ──',W/2,H/2+100);
+  }
+  ctx.textAlign='left';
+}
+
+// ── Loop ───────────────────────────────────────────────────────────
+function draw() {
+  ctx.clearRect(0,0,W,H); ctx.shadowBlur=0;
+  if(state===ST.START){ drawStart(); return; }
+  drawBG(); drawGems(); drawEnemies(); drawBullets(); drawPlayer(); drawHUD();
+  if(state===ST.LEVELUP) drawLevelUp();
+  if(state===ST.OVER)    drawOver();
+}
+
+function loop(ts) {
+  if(!lastTs) lastTs=ts;
+  const dt=Math.min((ts-lastTs)/1000,0.05);
+  lastTs=ts; animT+=dt;
+  update(dt); draw();
+  requestAnimationFrame(loop);
+}
+
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
